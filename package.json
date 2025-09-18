@@ -1,6 +1,6 @@
 {
-  "name": "release-please",
-  "version": "17.1.2",
+  "name": "@janmaleta/release-please",
+  "version": "17.1.3-local-git.0",
   "description": "generate release PRs based on the conventionalcommits.org spec",
   "main": "./build/src/index.js",
   "bin": "./build/src/bin/release-please.js",
@@ -21,7 +21,7 @@
     "!build/src/**/*.map",
     "schemas"
   ],
-  "repository": "googleapis/release-please",
+  "repository": "janmaleta/release-please",
   "keywords": [
     "release",
     "conventional-commits"
