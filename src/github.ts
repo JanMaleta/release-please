@@ -15,6 +15,7 @@
 import {createPullRequest} from 'code-suggester';
 import {PullRequest} from './pull-request';
 import {Commit} from './commit';
+import {execSync} from 'child_process';
 
 import {Octokit} from '@octokit/rest';
 import {request} from '@octokit/request';
@@ -209,6 +210,7 @@ export class GitHub {
   private graphql: Function;
   private fileCache: RepositoryFileCache;
   private logger: Logger;
+  private useLocalGit: boolean = false;
 
   private constructor(options: GitHubOptions) {
     this.repository = options.repository;
@@ -217,6 +219,19 @@ export class GitHub {
     this.graphql = options.octokitAPIs.graphql;
     this.fileCache = new RepositoryFileCache(this.octokit, this.repository);
     this.logger = options.logger ?? defaultLogger;
+
+    // Check environment variable to enable local git mode
+    if (process.env.RELEASE_PLEASE_USE_LOCAL_GIT === 'true') {
+      this.enableLocalGitMode();
+    }
+  }
+
+  /**
+   * Enable local git mode to avoid GitHub API calls for commit history
+   */
+  enableLocalGitMode(): void {
+    this.useLocalGit = true;
+    this.logger.info('Enabled local git mode - using local repository for commit history');
   }
 
   static createDefaultAgent(baseUrl: string, defaultProxy?: ProxyOption) {
@@ -394,6 +409,14 @@ export class GitHub {
     cursor?: string,
     options: CommitIteratorOptions = {}
   ): Promise<CommitHistory | null> {
+    // Use local git if enabled to avoid GitHub API calls
+    if (this.useLocalGit) {
+      this.logger.debug(
+        `Using local git to fetch merge commits on branch ${targetBranch} with cursor: ${cursor}`
+      );
+      return this.mergeCommitsLocal(targetBranch, cursor, options);
+    }
+
     this.logger.debug(
       `Fetching merge commits on branch ${targetBranch} with cursor: ${cursor}`
     );
@@ -550,6 +573,188 @@ export class GitHub {
       pageInfo: history.pageInfo,
       data: commitData,
     };
+  }
+
+  /**
+   * Local git-based implementation of mergeCommitsGraphQL
+   * Uses local git history instead of GitHub API
+   */
+  private async mergeCommitsLocal(
+    targetBranch: string,
+    cursor?: string,
+    options: CommitIteratorOptions = {}
+  ): Promise<CommitHistory | null> {
+    try {
+      const limit = 10; // Match GraphQL default
+      const skipCount = cursor ? parseInt(cursor, 10) : 0;
+
+      // Get merge commits from local git history
+      const gitCommand = [
+        'git',
+        'log',
+        '--merges',
+        '--first-parent',
+        `--skip=${skipCount}`,
+        `--max-count=${limit}`,
+        '--format=%H|%s|%b|||',
+        targetBranch
+      ].join(' ');
+
+      this.logger.debug(`Executing local git command: ${gitCommand}`);
+
+      const output = execSync(gitCommand, {
+        encoding: 'utf8',
+        maxBuffer: 1024 * 1024 * 10, // 10MB buffer
+      });
+
+      if (!output.trim()) {
+        this.logger.debug('No merge commits found in local repository');
+        return null;
+      }
+
+      const commitStrings = output.split('|||').filter(s => s.trim());
+      const commits: Commit[] = [];
+
+      for (const commitStr of commitStrings) {
+        const lines = commitStr.trim().split('\n');
+        if (lines.length === 0) continue;
+
+        const firstLine = lines[0];
+        const parts = firstLine.split('|');
+        if (parts.length < 2) continue;
+
+        const sha = parts[0];
+        const subject = parts[1];
+        const bodyLines = lines.slice(1);
+        const body = bodyLines.join('\n').trim();
+        const message = subject + (body ? '\n\n' + body : '');
+
+        const commit: Commit = {
+          sha,
+          message
+        };
+
+        // Extract PR information from commit message
+        const prInfo = this.extractPullRequestInfoFromMessage(message);
+        if (prInfo) {
+          commit.pullRequest = prInfo;
+
+          // Get files from PR if possible, otherwise from commit
+          if (options.backfillFiles) {
+            commit.files = this.getCommitFilesLocal(sha);
+            if (commit.pullRequest && commit.files) {
+              // Create a new object with files since the property is readonly
+              commit.pullRequest = {
+                ...commit.pullRequest,
+                files: commit.files
+              };
+            }
+          }
+        } else if (options.backfillFiles) {
+          commit.files = this.getCommitFilesLocal(sha);
+        }
+
+        commits.push(commit);
+      }
+
+      // Calculate pagination info
+      const hasNextPage = commits.length === limit;
+      const endCursor = hasNextPage ? (skipCount + limit).toString() : undefined;
+
+      this.logger.debug(`Local git returned ${commits.length} commits, hasNextPage: ${hasNextPage}`);
+
+      return {
+        pageInfo: {
+          hasNextPage,
+          endCursor
+        },
+        data: commits
+      };
+
+    } catch (error) {
+      this.logger.error('Error getting local commits:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Extract Pull Request information from commit message
+   */
+  private extractPullRequestInfoFromMessage(message: string): PullRequest | undefined {
+    // Look for "Merge pull request #123 from branch-name" pattern
+    const prMergePattern = /Merge pull request #(\d+) from ([^\/\s]+)\/(.+)/;
+    const match = message.match(prMergePattern);
+
+    if (!match) {
+      // Try alternative patterns like "feat: xyz (#123)"
+      const prRefPattern = /\(#(\d+)\)/;
+      const refMatch = message.match(prRefPattern);
+
+      if (!refMatch) {
+        return undefined;
+      }
+
+      const prNumber = refMatch[1];
+      const title = message.split('\n')[0] || '';
+      const body = message.split('\n').slice(1).join('\n').trim();
+
+      return {
+        headBranchName: 'unknown',
+        baseBranchName: 'main',
+        number: parseInt(prNumber, 10),
+        title,
+        body,
+        labels: [],
+        files: [],
+        sha: undefined
+      };
+    }
+
+    const [, prNumber, owner, headBranch] = match;
+
+    // Extract title (usually the first line after the merge line)
+    const lines = message.split('\n').filter(line => line.trim());
+    const title = lines.length > 1 ? lines[1] : '';
+    const body = lines.slice(2).join('\n').trim();
+
+    // Extract labels from commit message (if they follow a pattern like [label1][label2])
+    const labelPattern = /\[([^\]]+)\]/g;
+    const labels: string[] = [];
+    let labelMatch;
+    while ((labelMatch = labelPattern.exec(message)) !== null) {
+      labels.push(labelMatch[1]);
+    }
+
+    return {
+      headBranchName: headBranch,
+      baseBranchName: 'main', // Assume main branch as default
+      number: parseInt(prNumber, 10),
+      title,
+      body,
+      labels,
+      files: [], // Will be filled separately if needed
+      sha: undefined // This would be the original commit SHA, not merge commit
+    };
+  }
+
+  /**
+   * Get list of files changed in a commit using local git
+   */
+  private getCommitFilesLocal(sha: string): string[] {
+    try {
+      const output = execSync(
+        `git diff-tree --no-commit-id --name-only -r ${sha}`,
+        {
+          encoding: 'utf8'
+        }
+      );
+      const files = output.trim().split('\n').filter(file => file.trim());
+      this.logger.debug(`Found ${files.length} files in commit ${sha}`);
+      return files;
+    } catch (error) {
+      this.logger.error(`Error getting files for commit ${sha}:`, error);
+      return [];
+    }
   }
 
   /**
