@@ -220,8 +220,9 @@ export class GitHub {
     this.fileCache = new RepositoryFileCache(this.octokit, this.repository);
     this.logger = options.logger ?? defaultLogger;
 
-    // Check environment variable to enable local git mode
-    if (process.env.RELEASE_PLEASE_USE_LOCAL_GIT === 'true') {
+    if (process.env.RELEASE_PLEASE_USE_LOCAL_GIT === 'true' &&
+        process.env.NODE_ENV !== 'test' &&
+        process.env.ENVIRONMENT !== 'test') {
       this.enableLocalGitMode();
     }
   }
